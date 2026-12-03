@@ -1,0 +1,282 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.Win32;
+using UTestGen.Engine;
+using Index = UTestGen.Engine.Index;
+
+namespace UTestGen;
+public partial class MainWindow : Window
+{
+    Index? index;
+    CancellationTokenSource? work;
+    Node? selected;
+    Output? output;
+    bool syncingPicker;
+    public MainWindow()
+    {
+        InitializeComponent();
+        Closed += (_, _) =>
+        {
+            work?.Cancel();
+            if (work == null)
+                index?.Dispose();
+        };
+    }
+
+    async Task Busy(Func<CancellationToken, Task> action)
+    {
+        if (work != null)
+            return;
+        using var scope = new CancellationTokenSource();
+        work = scope;
+        RefreshButtons();
+        try
+        {
+            await action(scope.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            Status.Text = "Cancelled.";
+        }
+        catch (Exception ex)
+        {
+            Status.Text = "Operation failed. See Analysis.";
+            Notes.Text = ex.ToString();
+            Tabs.SelectedIndex = 2;
+        }
+        finally
+        {
+            work = null;
+            RefreshButtons();
+            if (!IsLoaded)
+                index?.Dispose();
+        }
+    }
+
+    void RefreshButtons()
+    {
+        bool idle = work == null;
+        TargetPicker.IsEnabled = OpenButton.IsEnabled = Explorer.IsEnabled = Suites.IsEnabled = MissingOnly.IsEnabled = idle;
+        CancelButton.IsEnabled = !idle;
+        Progress.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
+        Progress.IsIndeterminate = !idle;
+        GenerateButton.IsEnabled = idle && selected?.Targets.Count > 0;
+        CopyAll.IsEnabled = Save.IsEnabled = idle && output?.Scenarios.Any(s=>MissingOnly.IsChecked!=true || s.Status!="Existing")==true;
+        CopyOne.IsEnabled = idle && output?.Scenarios.Count > 0;
+    }
+
+    void ClearPreview()
+    {
+        output = null;
+        Editor.Text = "";
+        Scenarios.ItemsSource = null;
+        Notes.Text = "";
+        RefreshButtons();
+    }
+
+    async void Open_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Filter = "C# solution or project|*.sln;*.slnx;*.csproj",
+            CheckFileExists = true
+        };
+        if (dialog.ShowDialog() != true)
+            return;
+        await Busy(async ct =>
+        {
+            var status = new Progress<string>(s => Status.Text = s);
+            
+            var next = await Task.Run(() => Index.Load(dialog.FileName, status, ct), ct);
+            var previous = index;
+            index = next;
+            selected = null;
+            PathLabel.Text = dialog.FileName;
+            Explorer.ItemsSource = new[]
+            {
+                next.Root
+            };
+            TargetPicker.ItemsSource = null;
+            LoadLog.Text = string.Join("\n\n",next.Messages);
+            Suites.ItemsSource = next.Suites.Count == 0 ? new object[]{"No test project · xUnit defaults"} : next.Suites;
+            Suites.SelectedIndex = 0;
+            ShowSelection();
+            previous?.Dispose();
+            Explorer.UpdateLayout();
+            if (Explorer.ItemContainerGenerator.ContainerFromIndex(0)is TreeViewItem root)
+                root.IsExpanded = true;
+            Status.Text = $"Loaded {next.Root.Children.Count} C# projects · {next.Suites.Sum(s => s.Tests.Count)} existing tests · {next.Messages.Count} diagnostics";
+        });
+    }
+
+    void Cancel_Click(object sender, RoutedEventArgs e) => work?.Cancel();
+    async void Node_Changed(object sender, RoutedPropertyChangedEventArgs<object> e)
+    {
+        var node=e.NewValue as Node;
+        syncingPicker=true;
+        try
+        {
+            var choices=new List<Node>();
+            if(node!=null && node.Targets.Count>0)
+            {
+                choices.Add(node);
+                if(node.Kind!="Member")
+                    choices.AddRange(Members(node));
+            }
+            TargetPicker.ItemsSource=choices;
+            TargetPicker.SelectedIndex=choices.Count>0?0:-1;
+        }
+        finally { syncingPicker=false; }
+        await SelectTarget(node);
+    }
+
+    static IEnumerable<Node> Members(Node node)
+    {
+        foreach(var child in node.Children)
+        {
+            if(child.Kind=="Member")yield return child;
+            else foreach(var member in Members(child))yield return member;
+        }
+    }
+
+    async void Target_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if(!syncingPicker && TargetPicker.SelectedItem is Node node)await SelectTarget(node);
+    }
+
+    async Task SelectTarget(Node? node)
+    {
+        selected=node;
+        if(index?.Suites.Count>0 && selected?.Targets.FirstOrDefault() is {} target)
+            Suites.SelectedItem=index.Preferred(target);
+        ShowSelection();
+        if(selected?.Kind=="Member" && work==null)await GenerateSelected();
+    }
+
+    void ShowSelection()
+    {
+        if (!IsInitialized)
+            return;
+        ClearPreview();
+        var tests = selected == null ? [] : index?.ExistingFor(selected.Targets).ToList() ?? [];
+        Save.Content = Suites.SelectedItem is TestSuite ? "Save to project…" : "Save class as…";
+        Mapped.ItemsSource = tests;
+        MappedCount.Text = selected?.Targets.Count > 0 ? $"{tests.Count} mapped tests · {selected.Targets.Count} selected members" : selected?.SelectionHint ?? "Select a file, type or member.";
+        Mapped.SelectedIndex = tests.Count == 0 ? -1 : 0;
+        Source.Text = tests.FirstOrDefault()?.Source ?? "";
+        Conventions.Text = (Suites.SelectedItem as TestSuite)?.Profile.ToString() ?? Profile.Default + " (fallback)";
+    }
+
+    void Suite_Changed(object sender, SelectionChangedEventArgs e) => ShowSelection();
+    void Options_Click(object sender, RoutedEventArgs e) => ClearPreview();
+    void Mapped_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (Mapped.SelectedItem is Existing x)
+        {
+            Source.Text = x.Source;
+            Source.ToolTip = x.Path + " · line " + x.Line;
+        }
+    }
+
+    async void Generate_Click(object sender, RoutedEventArgs e) => await GenerateSelected();
+
+    async Task GenerateSelected()
+    {
+        if (index == null || selected == null)
+            return;
+        var targets = selected.Targets.ToList();
+        var tests = index.ExistingFor(targets).ToList();
+        var suite = Suites.SelectedItem as TestSuite;
+        var missing = MissingOnly.IsChecked == true;
+        await Busy(async ct =>
+        {
+            ClearPreview();
+            Status.Text = "Analyzing paths and compiling the preview…";
+            output = await Task.Run(() => Generator.Generate(targets, suite, tests, missing, ct), ct);
+            Editor.Text = output.Code;
+            Scenarios.ItemsSource = output.Scenarios;
+            Notes.Text = string.Join("\n\n", output.Notes);
+            Tabs.SelectedIndex = output.Scenarios.Count == 0 ? 2 : 0;
+            int drafts=output.Scenarios.Count(s=>s.Status=="Draft");
+            int emitted=output.Scenarios.Count(s=>s.Status!="Draft" && (!missing || s.Status!="Existing"));
+            Status.Text = output.Scenarios.Count==0
+                ? selected.Label+" · "+(output.Notes.LastOrDefault()??"No eligible scenarios.")
+                : $"{selected.Label} · {emitted} generated tests · {drafts} drafts" + (suite==null?" · xUnit defaults":"");
+        });
+    }
+
+    void Scenario_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (Scenarios.SelectedItem is Scenario row && Editor.Text.IndexOf(row.Name, StringComparison.Ordinal)is int offset && offset >= 0)
+        {
+            Editor.CaretOffset = offset;
+            Editor.ScrollToLine(Editor.Document.GetLineByOffset(offset).LineNumber);
+        }
+    }
+
+    void Copy(string text)
+    {
+        try
+        {
+            Clipboard.SetText(text);
+            Status.Text = "Copied to clipboard.";
+        }
+        catch (Exception ex)
+        {
+            Status.Text = ex.Message;
+        }
+    }
+
+    void CopyAll_Click(object sender, RoutedEventArgs e) => Copy(Editor.Text);
+    void CopyOne_Click(object sender, RoutedEventArgs e)
+    {
+        if (Tabs.SelectedIndex == 1 && Scenarios.SelectedItem is Scenario row)
+        {
+            Copy(row.Source);
+            return;
+        }
+
+        var pos = Editor.CaretOffset;
+        var method = CSharpSyntaxTree.ParseText(Editor.Text).GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().FirstOrDefault(m => m.FullSpan.Contains(pos));
+        if (method != null)
+            Copy(method.ToString());
+        else
+            Status.Text = "Place the caret inside a test method or select a scenario.";
+    }
+
+    async void Save_Click(object sender, RoutedEventArgs e)
+    {
+        if (output == null)
+            return;
+        var folder = Path.GetDirectoryName((Suites.SelectedItem as TestSuite)?.Project.FilePath ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),"Tests.cs"));
+        var dialog = new SaveFileDialog
+        {
+            Filter = "C# source|*.cs",
+            InitialDirectory = folder,
+            FileName = output.ClassName + ".cs",
+            DefaultExt = ".cs",
+            OverwritePrompt = true
+        };
+        if (dialog.ShowDialog() != true)
+            return;
+        var temporary = Path.Combine(Path.GetDirectoryName(dialog.FileName)!, "." + Guid.NewGuid() + ".tmp");
+        try
+        {
+            await File.WriteAllTextAsync(temporary, Editor.Text);
+            File.Move(temporary, dialog.FileName, true);
+            Status.Text = "Saved " + dialog.FileName + ". Reopen the solution to refresh the test index.";
+        }
+        catch (Exception ex)
+        {
+            Status.Text = ex.Message;
+        }
+        finally
+        {
+            if (File.Exists(temporary))
+                File.Delete(temporary);
+        }
+    }
+}
