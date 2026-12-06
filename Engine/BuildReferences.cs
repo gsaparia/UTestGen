@@ -16,20 +16,31 @@ internal sealed class BuildReferences(Action<string> log, CancellationToken ct)
         AttributesToSkip = FileAttributes.ReparsePoint
     };
     private sealed record Binary(string Path, AssemblyName Identity, AssemblyName[] Dependencies);
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<PortableExecutableReference,AssemblyName> recovered = new();
+    internal static AssemblyName? RecoveredIdentity(PortableExecutableReference reference)=>recovered.TryGetValue(reference,out var identity)?identity:null;
     private readonly Dictionary<string, List<Binary>> folders = new(Names);
+    private readonly Dictionary<string, HashSet<string>> publicTypes = new(Names);
     private readonly Dictionary<string, PortableExecutableReference> references = new(Names);
 
     private static bool Unreadable(Exception ex) => ex is IOException or UnauthorizedAccessException or BadImageFormatException;
 
-    internal static bool AlreadyBuilt(string entry)
+    internal static bool AlreadyBuilt(string entry, CancellationToken ct)
     {
         try
         {
             var projects = SourceWorkspace.Entries(entry).ToArray();
-            return projects.Length > 0 && projects.All(p =>
+            if (projects.Length == 0) return false;
+            if (projects.All(p =>
             {
                 var bin = Path.Combine(Path.GetDirectoryName(p)!, "bin");
                 return Directory.Exists(bin) && Directory.EnumerateFiles(bin,"*.dll",Recursive).Any();
+            })) return true;
+            var outputs = OutputFolders.Discover([OutputFolders.SearchRoot(entry), ..projects.Select(p=>Path.GetDirectoryName(p)!)],ct)
+                .SelectMany(d=>Directory.EnumerateFiles(d,"*.dll",Recursive))
+                .Select(Path.GetFileNameWithoutExtension).ToHashSet(Names);
+            return projects.All(p => {
+                var assembly=XDocument.Load(p).Descendants().LastOrDefault(e=>e.Name.LocalName=="AssemblyName")?.Value;
+                return outputs.Contains(assembly ?? Path.GetFileNameWithoutExtension(p));
             });
         }
         catch (Exception ex) when (Unreadable(ex) || ex is System.Xml.XmlException) { return false; }
@@ -84,15 +95,19 @@ internal sealed class BuildReferences(Action<string> log, CancellationToken ct)
     }
 
     // Return a derived Roslyn snapshot. Never apply these synthetic references to a user's MSBuild project.
-    internal async Task<Solution> Resolve(Solution solution, bool solutionEntry)
+    internal async Task<Solution> Resolve(Solution solution, string entry)
     {
         var setting = ReadFolder();
         PortableExecutableReference[]? framework = null;
-        var siblingBinaries = solutionEntry
-            ? solution.Projects.Where(p=>p.Language==LanguageNames.CSharp && p.FilePath!=null)
-                .Select(p=>Path.Combine(Path.GetDirectoryName(p.FilePath!)!,"bin")).Distinct(Names)
-                .SelectMany(ScanFolder).OrderBy(b=>b.Path,Names).ToLookup(b=>b.Identity.Name!,Names)
-            : Enumerable.Empty<Binary>().ToLookup(b=>b.Identity.Name!,Names);
+        var projectDirs = solution.Projects.Where(p=>p.Language==LanguageNames.CSharp && p.FilePath!=null)
+            .Select(p=>Path.GetDirectoryName(p.FilePath!)!).Distinct(Names).ToArray();
+        var roots = OutputFolders.Discover(projectDirs.Append(OutputFolders.SearchRoot(entry)),ct).ToList();
+        if (setting!=null)
+            foreach (var directory in projectDirs)
+                try { roots.Add(Path.GetFullPath(setting,directory)); }
+                catch(Exception ex) when(ex is ArgumentException or NotSupportedException or IOException) { }
+        var siblingBinaries = roots.Distinct(Names).SelectMany(ScanFolder)
+            .OrderBy(b=>b.Path,Names).ToLookup(b=>b.Identity.Name!,Names);
         foreach (var id in solution.GetProjectDependencyGraph().GetTopologicallySortedProjects(ct))
         {
             var project = solution.GetProject(id)!;
@@ -109,7 +124,7 @@ internal sealed class BuildReferences(Action<string> log, CancellationToken ct)
             }
             log($"{project.Name}: searching {bin}"+(extra==null ? "" : $" and {extra}"+(Directory.Exists(extra)?"":" (missing)")));
             var local = ScanFolder(bin);
-            var own = local.Where(b=>Names.Equals(b.Identity.Name,project.AssemblyName))
+            var own = local.Concat(siblingBinaries[project.AssemblyName!]).Where(b=>Names.Equals(b.Identity.Name,project.AssemblyName))
                 .OrderByDescending(b=>Names.Equals(b.Path,project.OutputFilePath))
                 .ThenByDescending(b=>File.GetLastWriteTimeUtc(b.Path)).ThenBy(b=>b.Path,Names).FirstOrDefault();
             var preferredDir = Path.GetDirectoryName(own?.Path);
@@ -131,6 +146,11 @@ internal sealed class BuildReferences(Action<string> log, CancellationToken ct)
             if (available.Count==0 && siblingBinaries.Count==0) continue;
             var known = compilation.ReferencedAssemblyNames.Select(n=>n.Name).ToHashSet(Names);
             known.Add(project.AssemblyName!);
+            // Framework reference assemblies already define the platform types. Runtime
+            // implementation files from self-contained and WASM outputs duplicate them.
+            if (compilation.GetSpecialType(SpecialType.System_Object).TypeKind != TypeKind.Error)
+                foreach (var name in siblingBinaries.Select(group => group.Key).Concat(available.Select(group => group.Key)))
+                    if (name.StartsWith("System.Private.", StringComparison.Ordinal)) known.Add(name);
             var pending = new Queue<AssemblyName>(own?.Dependencies ?? []);
             // An explicit reference can still matter when the last binary is stale or unavailable.
             try
@@ -149,7 +169,7 @@ internal sealed class BuildReferences(Action<string> log, CancellationToken ct)
                 while(pending.TryDequeue(out var want))
                 {
                     ct.ThrowIfCancellationRequested();
-                    if(!visited.Add(want.FullName)) continue;
+                    if(!visited.Add(want.FullName) || known.Contains(want.Name!)) continue;
                     var options=available[want.Name!].Concat(siblingBinaries[want.Name!]);
                     if(!options.Any())continue;
                     var binary=want.Version==null ? options.First() : options.FirstOrDefault(b=>Names.Equals(b.Identity.FullName,want.FullName));
@@ -162,7 +182,11 @@ internal sealed class BuildReferences(Action<string> log, CancellationToken ct)
                     if(known.Contains(binary.Identity.Name!))continue;
                     try
                     {
-                        if(!references.TryGetValue(binary.Path,out var reference))references[binary.Path]=reference=MetadataReference.CreateFromFile(binary.Path);
+                        if(!references.TryGetValue(binary.Path,out var reference))
+                        {
+                            references[binary.Path]=reference=MetadataReference.CreateFromFile(binary.Path);
+                            recovered.Add(reference,binary.Identity);
+                        }
                         added.Add(reference); known.Add(binary.Identity.Name!);
                         log($"{project.Name}: added {binary.Identity.FullName} from {binary.Path}");
                     }
@@ -182,25 +206,36 @@ internal sealed class BuildReferences(Action<string> log, CancellationToken ct)
             ResolvePending();
             if(missing.Count>0)
             {
-                foreach(var group in available.Where(g=>!known.Contains(g.Key)))
+                var matches = missing.ToDictionary(name=>name,_=>new Dictionary<string,Binary>(Names));
+                foreach(var binary in available.SelectMany(g=>g).Concat(siblingBinaries.SelectMany(g=>g))
+                    .DistinctBy(b=>b.Path,Names).Where(b=>!known.Contains(b.Identity.Name!)))
                 {
-                    foreach(var b in group)
+                    ct.ThrowIfCancellationRequested();
+                    try
                     {
-                        ct.ThrowIfCancellationRequested();
-                        try
+                        if(!publicTypes.TryGetValue(binary.Path,out var types))
                         {
-                            using var stream=File.OpenRead(b.Path);
+                            using var stream=File.OpenRead(binary.Path);
                             using var pe=new PEReader(stream);
                             var md=pe.GetMetadataReader();
-                            bool matches=md.TypeDefinitions.Any(h=>{
-                                var def=md.GetTypeDefinition(h);
-                                if((def.Attributes & TypeAttributes.VisibilityMask) is not (TypeAttributes.Public or TypeAttributes.NestedPublic))return false;
-                                return missing.Contains(md.GetString(def.Name).Split('`')[0]);
-                            });
-                            if(matches){pending.Enqueue(b.Identity);break;}
+                            types=new(StringComparer.Ordinal);
+                            foreach(var handle in md.TypeDefinitions)
+                            {
+                                var def=md.GetTypeDefinition(handle);
+                                if((def.Attributes & TypeAttributes.VisibilityMask) is TypeAttributes.Public or TypeAttributes.NestedPublic)
+                                    types.Add(md.GetString(def.Name).Split('`')[0]);
+                            }
+                            publicTypes[binary.Path]=types;
                         }
-                        catch(Exception ex) when(Unreadable(ex)){log($"{project.Name}: {ex.Message}");}
+                        foreach(var name in missing.Where(types.Contains))
+                            matches[name].TryAdd(binary.Identity.FullName,binary);
                     }
+                    catch(Exception ex) when(Unreadable(ex)){log($"{project.Name}: {ex.Message}");}
+                }
+                foreach(var (name,options) in matches)
+                {
+                    if(options.Count==1)pending.Enqueue(options.Values.First().Identity);
+                    else if(options.Count>1)log($"{project.Name}: multiple assembly identities define {name}: {string.Join(", ",options.Keys)}. Supply the intended reference.");
                 }
                 ResolvePending();
             }

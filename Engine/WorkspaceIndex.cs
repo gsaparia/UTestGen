@@ -8,6 +8,7 @@ using Microsoft.CodeAnalysis.MSBuild;
 namespace UTestGen.Engine;
 public sealed record Target(IMethodSymbol Method, SyntaxNode Syntax, SemanticModel Model, Project Project)
 {
+    public INamedTypeSymbol? ReceiverType { get; init; }
     public string Key => Index.Key(Method);
 }
 
@@ -78,7 +79,7 @@ public sealed class Index : IDisposable
             {
                 var sdk = await LocalSdk.Resolve(directory, ct);
                 index.Messages.Enqueue($"Selected SDK {sdk.Version} · {sdk.Directory}");
-                if (BuildReferences.AlreadyBuilt(path))
+                if (BuildReferences.AlreadyBuilt(path, ct))
                     index.Messages.Enqueue("Using existing project outputs. Skipped package restore.");
                 else
                 {
@@ -99,7 +100,7 @@ public sealed class Index : IDisposable
             index.workspace.Dispose();
             index.workspace = loaded;
             status.Report("Resolving references from build outputs…");
-            var enriched = await new BuildReferences(index.Messages.Enqueue, ct).Resolve(loaded.CurrentSolution, !path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase));
+            var enriched = await new BuildReferences(index.Messages.Enqueue, ct).Resolve(loaded.CurrentSolution, path);
             foreach (var p in enriched.Projects.Where(p => p.Language == LanguageNames.CSharp))
             {
                 ct.ThrowIfCancellationRequested();
@@ -180,8 +181,17 @@ public sealed class Index : IDisposable
             var file = folder.Child(doc.Name, "File");
             if(root.ChildNodes().Any(n=>n is GlobalStatementSyntax))
             {
-                file.SelectionHint="Top-level startup and middleware require a host-level test. Select a declared type or method for unit generation.";
-                Messages.Enqueue(p.Name+"/"+doc.Name+" — "+file.SelectionHint);
+                if(model.Compilation.GetEntryPoint(ct) is {} entry && (HostHeaders.Find(root,model).Count>0 || root.DescendantNodes().OfType<InvocationExpressionSyntax>().Any(i=>model.GetSymbolInfo(i,ct).Symbol is IMethodSymbol {Name:"CreateBuilder",ContainingType.Name:"WebApplication"})))
+                {
+                    var target=new Target(entry,root,model,p);
+                    file.Child("Application startup", "Member").Targets.Add(target);
+                    file.Targets.Add(target);
+                }
+                else
+                {
+                    file.SelectionHint="Top-level startup and middleware require a host-level test. Select a declared type or method for unit generation.";
+                    Messages.Enqueue(p.Name+"/"+doc.Name+" — "+file.SelectionHint);
+                }
             }
             foreach (var td in root.DescendantNodes().OfType<TypeDeclarationSyntax>())
             {

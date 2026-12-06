@@ -14,6 +14,10 @@ public partial class MainWindow : Window
     CancellationTokenSource? work;
     Node? selected;
     Output? output;
+    TestRunEvidence? testResults;
+    string? resultsFile;
+    ExecutedCoverage? coverage;
+    string? coverageFile;
     bool syncingPicker;
     public MainWindow()
     {
@@ -63,9 +67,10 @@ public partial class MainWindow : Window
         CancelButton.IsEnabled = !idle;
         Progress.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
         Progress.IsIndeterminate = !idle;
+        ExportProject.IsEnabled = idle && selected?.Targets.Count > 0;
         GenerateButton.IsEnabled = idle && selected?.Targets.Count > 0;
         CopyAll.IsEnabled = Save.IsEnabled = idle && output?.Scenarios.Any(s=>MissingOnly.IsChecked!=true || s.Status!="Existing")==true;
-        CopyOne.IsEnabled = idle && output?.Scenarios.Count > 0;
+        CopyOne.IsEnabled = idle && output?.Code.Length > 0;
     }
 
     void ClearPreview()
@@ -95,6 +100,7 @@ public partial class MainWindow : Window
             index = next;
             selected = null;
             PathLabel.Text = dialog.FileName;
+            coverage=null; coverageFile=null; testResults=null; resultsFile=null;
             Explorer.ItemsSource = new[]
             {
                 next.Root
@@ -161,6 +167,7 @@ public partial class MainWindow : Window
         if (!IsInitialized)
             return;
         ClearPreview();
+        RefreshNotes();
         var tests = selected == null ? [] : index?.ExistingFor(selected.Targets).ToList() ?? [];
         Save.Content = Suites.SelectedItem is TestSuite ? "Save to project…" : "Save class as…";
         Mapped.ItemsSource = tests;
@@ -181,6 +188,52 @@ public partial class MainWindow : Window
         }
     }
 
+    async void ImportCoverage_Click(object sender,RoutedEventArgs e)
+    {
+        var dialog=new OpenFileDialog {Filter="Cobertura coverage (*.xml)|*.xml"};
+        if(dialog.ShowDialog()!=true)return;
+        await Busy(async ct=>
+        {
+            coverage=await Task.Run(()=>ExecutedCoverage.Load(dialog.FileName),ct);
+            coverageFile=Path.GetFileName(dialog.FileName);
+            RefreshNotes();
+            Status.Text="Loaded executed coverage from "+coverageFile+".";
+        });
+    }
+    async void ImportResults_Click(object sender,RoutedEventArgs e)
+    {
+        var dialog=new OpenFileDialog {Filter="VSTest results (*.trx)|*.trx"};
+        if(dialog.ShowDialog()!=true)return;
+        await Busy(async ct=>{
+            testResults=await Task.Run(()=>TestRunEvidence.Load(dialog.FileName),ct);
+            resultsFile=Path.GetFileName(dialog.FileName);
+            RefreshNotes();
+        });
+    }
+    void RefreshNotes()
+    {
+        var lines=new List<string>();
+        if(coverage!=null && selected!=null)
+        {
+            lines.Add("Executed coverage · "+coverageFile+" · match this report to the source revision");
+            lines.AddRange(coverage.Describe(selected.Targets));
+        }
+        if(output!=null && testResults!=null)
+        {
+            lines.Add("Test execution · "+resultsFile+" · match this run to the generated revision");
+            lines.AddRange(testResults.Describe(output,MissingOnly.IsChecked==true));
+        }
+        if(output!=null)
+        {
+            if(coverage==null)lines.Add("Executed branch coverage · Unknown. Import a Cobertura report from the generated revision.");
+            lines.Add("Static analysis and expected behavior sources");
+            lines.AddRange(output.Notes.Where(n=>!n.Contains(" / ") && !n.Contains("Needs evidence for")));
+            lines.Add("Unverified paths and fixture requirements");
+            lines.AddRange(output.Notes.Where(n=>n.Contains(" / ") || n.Contains("Needs evidence for")));
+        }
+        Notes.Text=string.Join("\n\n",lines);
+    }
+
     async void Generate_Click(object sender, RoutedEventArgs e) => await GenerateSelected();
 
     async Task GenerateSelected()
@@ -197,14 +250,13 @@ public partial class MainWindow : Window
             Status.Text = "Analyzing paths and compiling the preview…";
             output = await Task.Run(() => Generator.Generate(targets, suite, tests, missing, ct), ct);
             Editor.Text = output.Code;
-            Scenarios.ItemsSource = output.Scenarios;
-            Notes.Text = string.Join("\n\n", output.Notes);
-            Tabs.SelectedIndex = output.Scenarios.Count == 0 ? 2 : 0;
-            int drafts=output.Scenarios.Count(s=>s.Status=="Draft");
-            int emitted=output.Scenarios.Count(s=>s.Status!="Draft" && (!missing || s.Status!="Existing"));
-            Status.Text = output.Scenarios.Count==0
+            Scenarios.ItemsSource = output.Outcomes.ToList();
+            RefreshNotes();
+            Tabs.SelectedIndex = output.Code.Length == 0 ? 2 : 0;
+            int emitted=output.Scenarios.Count(s=>!missing || s.Status!="Existing");
+            Status.Text = output.Code.Length==0
                 ? selected.Label+" · "+(output.Notes.LastOrDefault()??"No eligible scenarios.")
-                : $"{selected.Label} · {emitted} generated tests · {drafts} drafts" + (suite==null?" · xUnit defaults":"");
+                : $"{selected.Label} · {emitted} generated tests · {output.Outcomes.Count(row=>row.Status=="Blocked")} blocked attempts · {output.AnalysisGaps.Count(row=>row.Status=="Analysis gap")} additional analysis gaps" + (suite==null?" · xUnit defaults":"");
         });
     }
 
@@ -235,16 +287,34 @@ public partial class MainWindow : Window
     {
         if (Tabs.SelectedIndex == 1 && Scenarios.SelectedItem is Scenario row)
         {
-            Copy(row.Source);
+            if(row.Source.Length==0)Status.Text=row.Evidence;
+            else Copy(row.Source);
             return;
         }
 
         var pos = Editor.CaretOffset;
         var method = CSharpSyntaxTree.ParseText(Editor.Text).GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().FirstOrDefault(m => m.FullSpan.Contains(pos));
         if (method != null)
-            Copy(method.ToString());
+        {
+            var original=output?.Scenarios.FirstOrDefault(s=>s.Name==method.Identifier.ValueText);
+            Copy(original!=null && Editor.Text==output?.Code ? original.Source : method.ToString());
+        }
         else
             Status.Text = "Place the caret inside a test method or select a scenario.";
+    }
+
+    async void ExportProject_Click(object sender,RoutedEventArgs e)
+    {
+        if(selected==null || selected.Targets.Count==0)return;
+        var dialog=new OpenFolderDialog{Title="Choose a parent folder for the generated xUnit project"};
+        if(dialog.ShowDialog()!=true)return;
+        var targets=selected.Targets.ToArray();
+        await Busy(async ct=>
+        {
+            var progress=new Progress<string>(s=>Status.Text=s);
+            var project=await Task.Run(()=>RunnableProject.Export(targets,dialog.FolderName,progress,ct),ct);
+            Status.Text="Built "+project;
+        });
     }
 
     async void Save_Click(object sender, RoutedEventArgs e)

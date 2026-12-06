@@ -15,6 +15,7 @@ internal static class ManualFake
             name += m.Parameters.IsEmpty ? "_WithoutArguments" : "_With_" + string.Join("_And_",m.Parameters.Select(p=>Identifier(TypeName(p.Type))));
         return name;
     }
+    internal static string PropertySlot(IPropertySymbol p)=> "Value_"+Identifier(TypeName(p.ContainingType))+"_"+p.Name;
     public static string Define(ITypeSymbol type)
     {
         if (type is not INamedTypeSymbol named || named.TypeKind != TypeKind.Interface)
@@ -51,7 +52,9 @@ internal static class ManualFake
             }
             else if (member is IPropertySymbol p && !p.IsIndexer)
             {
-                lines.Add("    " + TypeName(p.Type) + " " + owner + Id(p.Name) + " { " + (p.GetMethod != null ? "get => default!; " : "") + (p.SetMethod != null ? (p.SetMethod.IsInitOnly ? "init" : "set") + " { } " : "") + "}");
+                string storage=PropertySlot(p);
+                lines.Add("    public "+TypeName(p.Type)+" "+storage+" { get; set; } = default!;");
+                lines.Add("    " + TypeName(p.Type) + " " + owner + Id(p.Name) + " { " + (p.GetMethod != null ? "get => "+storage+"; " : "") + (p.SetMethod != null ? (p.SetMethod.IsInitOnly ? "init" : "set") + " => "+storage+" = value; " : "") + "}");
             }
             else if (member is IEventSymbol ev)
                 lines.Add("    event " + TypeName(ev.Type) + " " + owner + Id(ev.Name) + " { add { } remove { } }");

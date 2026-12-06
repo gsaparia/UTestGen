@@ -1,1 +1,4 @@
-<Solution><Project Path="App/UTestGen.csproj" /><Project Path="Engine/UTestGen.Engine.csproj" /></Solution>
+<Solution>
+  <Project Path="App/UTestGen.csproj" />
+  <Project Path="Engine/UTestGen.Engine.csproj" />
+</Solution>

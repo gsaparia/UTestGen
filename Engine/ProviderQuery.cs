@@ -34,8 +34,10 @@ internal sealed record ProviderQuery(Target Target, IMethodSymbol? Factory, IPro
         var methodName = target.Method.Name;
         var expectedName = "Expected" + (methodName.EndsWith("Async",StringComparison.Ordinal) ? methodName[..^5] : methodName);
         var prefix = expectedName["Expected".Length..];
+        bool IsToken(IParameterSymbol p) => p.Type.ToDisplayString()=="System.Threading.CancellationToken";
         var inputNames = target.Method.Parameters.Select(p=>prefix+char.ToUpperInvariant(p.Name[0])+p.Name[1..]).ToArray();
-        var reason = $"Requires a configured {context.Name} fixture with seeded {string.Join(" and ",sets.Concat(navigations))} and independently specified {expectedName} rows." + (inputNames.Length==0 ? "" : " Supply fixture input "+string.Join(", ",inputNames)+".");
+        var requiredInputs=target.Method.Parameters.Where(p=>!IsToken(p)).Select(p=>inputNames[p.Ordinal]).ToArray();
+        var reason = $"Requires a database-free {context.Name} fixture with fake {string.Join(" and ",sets.Concat(navigations))} and independently specified {expectedName} rows." + (requiredInputs.Length==0 ? "" : " Supply fixture input "+string.Join(", ",requiredInputs)+".");
         if (destination==null) return new(target,null,null,element,reason);
         var properties = destination.GetSymbolsWithName(expectedName,SymbolFilter.Member,ct).OfType<IPropertySymbol>()
             .Where(p=>p.IsStatic && p.GetMethod!=null && destination.IsSymbolAccessibleWithin(p.GetMethod,destination.Assembly) &&
@@ -51,7 +53,7 @@ internal sealed record ProviderQuery(Target Target, IMethodSymbol? Factory, IPro
         if (!Scalar(element) && !Properties(element).Any()) return new(target,null,null,element,"Requires a comparable projection for "+element.Name+".");
         var fixture=matches[0].factory.ContainingType;
         foreach(var p in target.Method.Parameters)
-            if(!fixture.GetMembers(inputNames[p.Ordinal]).OfType<IPropertySymbol>().Any(prop=>prop.IsStatic && prop.GetMethod!=null &&
+            if(!IsToken(p) && !fixture.GetMembers(inputNames[p.Ordinal]).OfType<IPropertySymbol>().Any(prop=>prop.IsStatic && prop.GetMethod!=null &&
                 destination.IsSymbolAccessibleWithin(prop.GetMethod,destination.Assembly) && SameType(prop.Type,p.Type)))
                 return new(target,null,null,element,reason);
         // Only operators on the outer query impose an order on its returned rows.
@@ -77,12 +79,18 @@ internal sealed record ProviderQuery(Target Target, IMethodSymbol? Factory, IPro
             .Select(p=>p.Name).Distinct().ToArray();
         var procedure=target.Syntax.DescendantNodes().OfType<InvocationExpressionSyntax>()
             .Select(i=>i.ArgumentList.Arguments.FirstOrDefault()?.Expression).OfType<LiteralExpressionSyntax>()
-            .Select(l=>l.Token.ValueText).FirstOrDefault(name=>name.StartsWith("sp_",StringComparison.OrdinalIgnoreCase));
-        if(procedure!=null)return $"Requires a configured {db.Name} fixture and a test database containing the {procedure} stored procedure with input data and an expected outcome.";
-        if(properties.Length>0)return $"Requires a configured {db.Name} fixture with seed data for {string.Join(", ",properties)} and an expected outcome for {target.Method.Name}.";
+            .FirstOrDefault(l=>l.Token.ValueText.StartsWith("sp_",StringComparison.OrdinalIgnoreCase));
+        if(procedure!=null)
+        {
+            var guards=procedure.Ancestors().OfType<IfStatementSyntax>().Reverse().Select(i=>
+                (i.Statement.Span.Contains(procedure.Span)?"":"!(")+i.Condition+(i.Statement.Span.Contains(procedure.Span)?"":")")).ToArray();
+            var scope=guards.Length==0?"":" On the path where "+string.Join(" and ",guards)+",";
+            return $"Requires an injectable command or repository boundary.{scope} Provide a fake command executor for {procedure.Token.ValueText} with scripted response rows.";
+        }
+        if(properties.Length>0)return $"Requires an in-memory {db.Name} fixture with fake rows for {string.Join(", ",properties)} and an expected outcome for {target.Method.Name}.";
         return null;
     }
-    static bool IsContext(INamedTypeSymbol? type) =>
+    internal static bool IsContext(INamedTypeSymbol? type) =>
         type!=null && (type.ToDisplayString()=="Microsoft.EntityFrameworkCore.DbContext" || IsContext(type.BaseType));
     static bool SameType(ITypeSymbol left,ITypeSymbol right) => TypeName(left)==TypeName(right) &&
         left.ContainingAssembly?.Identity.Name==right.ContainingAssembly?.Identity.Name;
@@ -93,7 +101,7 @@ internal sealed record ProviderQuery(Target Target, IMethodSymbol? Factory, IPro
         .Where(p=>!p.IsStatic && !p.IsIndexer && p.GetMethod?.DeclaredAccessibility==Accessibility.Public &&
             (Scalar(p.Type) || p.Type is IArrayTypeSymbol {Rank:1} a && Scalar(a.ElementType)));
 
-    static string AssertTrue(Profile p,string expression) => p.Assertions switch
+    internal static string AssertTrue(Profile p,string expression) => p.Assertions switch
     {
         "FluentAssertions"=>"("+expression+").Should().BeTrue();","Shouldly"=>"("+expression+").ShouldBeTrue();",
         _=>p.Framework switch {"NUnit"=>"Assert.That("+expression+", Is.True);","MSTest"=>"Assert.IsTrue("+expression+");",_=>"Assert.True("+expression+");"}
@@ -101,14 +109,14 @@ internal sealed record ProviderQuery(Target Target, IMethodSymbol? Factory, IPro
 
     public string Body(Profile profile)
     {
-        if (Reason!=null) return "// "+Reason+"\nthrow new NotImplementedException("+Literal(Reason)+");";
+        if (Reason!=null) throw new Review(Reason);
         string fixture=TypeName(Factory!.ContainingType);
         var lines=new List<string> {
             "// Arrange",
             "await using var db = "+(Async(Factory.ReturnType)?"await ":"")+fixture+"."+Id(Factory.Name)+"();",
             "var expected = "+fixture+"."+Id(Expected!.Name)+".ToArray();",
             "var sut = new "+TypeName(Target.Method.ContainingType)+"(db);",
-            "", "// Act", "var actual = (await sut."+Id(Target.Method.Name)+"("+string.Join(", ",Arguments!.Select(name=>fixture+"."+Id(name)))+")).ToArray();",
+            "", "// Act", "var actual = (await sut."+Id(Target.Method.Name)+"("+string.Join(", ",Arguments!.Select((name,i)=>Target.Method.Parameters[i].Type.ToDisplayString()=="System.Threading.CancellationToken" ? "global::System.Threading.CancellationToken.None" : fixture+"."+Id(name)))+")).ToArray();",
             "", "// Assert", AssertTrue(profile,"expected.Length > 0"),
             Generator.PropertyEqual(profile,"expected.Length","actual.Length")
         };

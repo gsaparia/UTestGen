@@ -35,7 +35,7 @@ internal static class DesignTimeFallback
                 JsonDocument json;
                 try
                 {
-                    var output = await LocalSdk.Run(Path.GetDirectoryName(file)!, ct, "msbuild", file, "-nologo", "-m:1", "-t:ResolveReferences", "-p:DesignTimeBuild=true", "-p:BuildProjectReferences=false", "-getProperty:AssemblyName,DefineConstants,TargetPath,OutputType,Nullable", "-getItem:Compile,ReferencePath,ProjectReference,Using");
+                    var output = await LocalSdk.Run(Path.GetDirectoryName(file)!, ct, "msbuild", file, "-nologo", "-m:1", "-t:ResolveReferences", "-p:DesignTimeBuild=true", "-p:BuildProjectReferences=false", "-getProperty:AssemblyName,DefineConstants,TargetPath,OutputType,Nullable,CompilerGeneratedFilesOutputPath,IntermediateOutputPath", "-getItem:Compile,ReferencePath,ProjectReference,Using,Page,ApplicationDefinition");
                     json = JsonDocument.Parse(output[output.IndexOf('{')..]);
                 }
                 catch (Exception ex)when (ex is not OperationCanceledException)
@@ -68,7 +68,21 @@ internal static class DesignTimeFallback
                     var usings = Get("Using", "Identity");
                     if (usings.Length > 0)
                         sol = sol.AddDocument(DocumentId.CreateNewId(id), "ImplicitUsings.g.cs", SourceText.From(string.Join("\n", usings.Select(u => "global using " + u + ";"))));
-                    foreach (var doc in Get("Compile", "FullPath").Distinct().Where(File.Exists))
+                    var projectDir = Path.GetDirectoryName(file)!;
+                    var sources = Get("Compile", "FullPath").ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var emitted = props.GetProperty("CompilerGeneratedFilesOutputPath").GetString();
+                    if (!string.IsNullOrWhiteSpace(emitted))
+                    {
+                        var folder = Path.GetFullPath(emitted, projectDir);
+                        if (Directory.Exists(folder))
+                            sources.UnionWith(Directory.EnumerateFiles(folder, "*.cs", SearchOption.AllDirectories));
+                    }
+                    var intermediate = props.GetProperty("IntermediateOutputPath").GetString();
+                    if (!string.IsNullOrWhiteSpace(intermediate))
+                        foreach (var page in Get("Page", "Identity").Concat(Get("ApplicationDefinition", "Identity")))
+                            if (!Path.IsPathRooted(page) && !page.StartsWith("..", StringComparison.Ordinal))
+                                sources.Add(Path.GetFullPath(Path.Combine(intermediate, Path.ChangeExtension(page, ".g.cs")), projectDir));
+                    foreach (var doc in sources.Where(File.Exists))
                     {
                         var rel = Path.GetRelativePath(Path.GetDirectoryName(file)!, doc);
                         var folders = rel.StartsWith("..") ? [] : rel.Split(Path.DirectorySeparatorChar).SkipLast(1).ToArray();
